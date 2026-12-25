@@ -29,3 +29,17 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "Refresh Bundesliga snapshot"
           git push origin HEAD:main
+      - name: Conditional group-aware Sports data refresh
+        run: python3 cache_conditional.py
+      - name: Commit only validated v3 data and bounded polling state
+        run: |
+          git add -- data/competitions-v3-poll-state.json
+          if [ -f data/competitions-v3.json ]; then
+            git add -- data/competitions-v3.json
+          fi
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update verified competition groups and polling state"
+          git push origin HEAD:main
+
