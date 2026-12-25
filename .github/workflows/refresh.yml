@@ -1,0 +1,31 @@
+name: Refresh public Bundesliga snapshot
+on:
+  schedule:
+    - cron: '17 3,15 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bundesliga-snapshot
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.repository == 'Malakinho/mkinho-sports-data' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 1
+      - run: python3 -m unittest -v
+      - run: python3 cache.py
+      - name: Commit only validated public snapshot
+        run: |
+          git add -- data/bundesliga.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Refresh Bundesliga snapshot"
+          git push origin HEAD:main
