@@ -5,7 +5,7 @@ from pathlib import Path
 from cache import normalize as normalize_bl1,update as update_bl1
 from cache_conditional import update,load_existing,UpstreamBackoff
 from match_details import (FILENAME,MAX_BYTES,MAX_GOALS,MAX_PER_LEAGUE,ROOT,
-                           normalize_details,load_details,serialize,update_details)
+                           normalize_details,load_details,serialize,update_details,read_half_time)
 from test_cache import rows
 from test_conditional import NOW,MARKER,NEW_MARKER,raw_fixture
 
@@ -58,6 +58,55 @@ class MatchDetails(unittest.TestCase):
         stats=update_details(self.file,[comp],CLOCK)
         self.assertEqual(stats["bl1"],dict(fixtures=2,venue=2,halfTime=1,scorerChain=1))
         self.assertEqual(load_details(self.file,CLOCK)["bl1"],comp)
+    def test_half_time_explicit_kind_overrides_numeric_id(self):
+        r=football_fixture()
+        r[0]["matchResults"]=[
+            dict(resultTypeID=2,resultTypeKind="After90Minutes",pointsTeam1=1,pointsTeam2=1),
+            dict(resultTypeID=1,resultTypeKind="AfterExtraTime",pointsTeam1=0,pointsTeam2=0),
+            dict(resultTypeID=9,resultTypeKind="HalfTime",pointsTeam1=1,pointsTeam2=0)]
+        b=raw(r)
+        canonical=normalize_bl1(b,2026,CHECKED)
+        self.assertEqual(canonical["matches"][0]["finalScore"],[1,1])
+        row=normalize_details(b,canonical)["matches"][0]
+        self.assertEqual(row["halfTimeScore"],[1,0])
+        self.assertEqual(read_half_time([dict(resultTypeID=2,resultTypeKind="HalfTime",
+                                             pointsTeam1=0,pointsTeam2=0)],"dfb"),[0,0])
+
+    def test_half_time_unknown_mixed_and_conflicting_kinds_fail_closed(self):
+        def result(id,value,kind=None,put_kind=True):
+            r=dict(resultTypeID=id,pointsTeam1=value[0],pointsTeam2=value[1])
+            if put_kind:r["resultTypeKind"]=kind
+            return r
+        for rows_ in (
+            [result(1,[1,0],"Unknown")],
+            [result(1,[1,0],None)],
+            [result(1,[1,0],"After90Minutes")],
+            [result(1,[1,0],"halftime")],
+            [result(1,[1,0],put_kind=False),result(2,[1,1],"After90Minutes")],
+            [result(1,[1,0],"HalfTime"),result(8,[0,0],"HalfTime")],
+            [result(1,[1,0],"HalfTime"),result(8,[True,0],"HalfTime")],
+            [result(1,[1,0],"HalfTime"),None],
+        ):
+            self.assertIsNone(read_half_time(rows_,"bl1"))
+        r=football_fixture()
+        r[0]["matchResults"][1]["resultTypeKind"]="Unknown"
+        row=normalized(r)["matches"][0]
+        self.assertNotIn("halfTimeScore",row)
+        self.assertIn("goals",row) # independent optional evidence remains
+
+    def test_legacy_half_time_allowlist_and_exact_kind_for_cup(self):
+        old=[dict(resultTypeID=1,pointsTeam1=0,pointsTeam2=0),
+             dict(resultTypeID=2,pointsTeam1=1,pointsTeam2=0)]
+        for cid in ("bl1","bl2","bl3","pl"):
+            self.assertEqual(read_half_time(old,cid),[0,0])
+        for cid in ("dfb","ucl","uel2026","uecl2026","del","CHL","PDCDWM"):
+            self.assertIsNone(read_half_time(old,cid))
+        known=[dict(resultTypeID=99,resultTypeKind="HalfTime",pointsTeam1=0,pointsTeam2=1)]
+        for cid in ("dfb","ucl","uel2026","uecl2026"):
+            self.assertEqual(read_half_time(known,cid),[0,1])
+        for cid in ("del","CHL","PDCDWM"):
+            self.assertIsNone(read_half_time(known,cid))
+
     def test_bad_optional_fields_dont_break_valid_fixtures_or_each_other(self):
         for mut in (
                 lambda r:r[0]["goals"].pop(),

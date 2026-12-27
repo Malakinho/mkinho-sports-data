@@ -48,13 +48,29 @@ def score(value):
     return [num(v,0,99) for v in value]
 
 
-def read_half_time(raw):
+# The legacy numeric convention is allowed only for the already audited
+# regular round-robin football competitions, never knockout/multi-phase cups.
+LEGACY_HALF_TIME={"bl1","bl2","bl3","pl"}
+
+
+def read_half_time(raw,league):
+    """Prefer the provider's exact semantic kind over legacy numeric IDs.
+
+    OpenLigaDB's August 2026 announcement explicitly allows numeric IDs and
+    resultTypeKind to differ. A partly kind-annotated response must not mix in
+    numeric guesses; legacy ID 1 applies only if the entire list has no kind
+    field and the competition is on the narrow vetted football allowlist.
+    """
+    if league not in FOOTBALL or not isinstance(raw,list) or any(not isinstance(r,dict) for r in raw):
+        return None
+    typed=any("resultTypeKind" in r for r in raw)
+    if not typed and league not in LEGACY_HALF_TIME:return None
     candidates=[]
     try:
-        # Official type id 1 is half-time; never infer from array order.
         for r in raw:
-            if isinstance(r,dict) and type(r.get("resultTypeID")) is int and r["resultTypeID"]==1:
-                candidates.append(score([r.get("pointsTeam1"),r.get("pointsTeam2")]))
+            selected=(r.get("resultTypeKind")=="HalfTime") if typed else (
+                type(r.get("resultTypeID")) is int and r["resultTypeID"]==1)
+            if selected:candidates.append(score([r.get("pointsTeam1"),r.get("pointsTeam2")]))
     except (ValueError,TypeError):
         return None
     return candidates[0] if candidates and all(x==candidates[0] for x in candidates) else None
@@ -150,7 +166,7 @@ def normalize_details(raw, canonical):
         # any score-like detail from a scheduled/unfinished game.
         if league in FOOTBALL and base.get("status")=="reported_finished" and base.get("finalScore") is not None:
             final=score(base["finalScore"])
-            ht=read_half_time(m.get("matchResults",[]))
+            ht=read_half_time(m.get("matchResults",[]),league)
             if ht is not None and all(ht[i]<=final[i] for i in (0,1)):
                 row["halfTimeScore"]=ht
             goals=read_goals(m.get("goals"),row,final)
