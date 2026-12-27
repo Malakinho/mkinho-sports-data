@@ -13,6 +13,7 @@ from normalize_v3 import (normalize_grouped,bundle_grouped,load_grouped,
     observation,canonical_change,compare_change,check_change)
 # Reuse validated v2 helper utilities, not its producer or output path.
 from cache_common import NoRedirect,wall_timeout,select_season,atomic_write,REQUEST_TIMEOUT
+from match_details import FILENAME,normalize_details,update_details
 
 OUTPUT=Path(__file__).parent/"data"/"competitions-v3.json"
 STATE=Path(__file__).parent/"data"/"competitions-v3-poll-state.json"
@@ -139,7 +140,7 @@ def choose_group(comp,now,poll_count):
 
 def jitter():time.sleep(random.SystemRandom().uniform(1.1,2.9))
 
-def update(output=OUTPUT,state_path=STATE,fetch=request,now=None,pause=jitter):
+def update(output=OUTPUT,state_path=STATE,fetch=request,now=None,pause=jitter,details_path=None):
     """Inject fetch/time/pause for deterministic offline tests. A marker
     change schedules a full fetch at the NEXT normal invocation; no pair
     of requests to the same league in a single run, even on failure."""
@@ -150,6 +151,8 @@ def update(output=OUTPUT,state_path=STATE,fetch=request,now=None,pause=jitter):
     output=Path(output);state_path=Path(state_path)
     previous=load_existing(output,clock);state=load_state(state_path)
     result=copy.deepcopy(previous)
+    details_path=Path(details_path) if details_path is not None else output.parent/FILENAME
+    details_updates=[]
     report=dict(downloaded=[],verified=[],pending=[],failed=[],deferred=[],backoff=None)
     current_slot=slot(clock)
     # Lexical AM/PM date sort also blocks clock rollback/repeated dispatch.
@@ -204,6 +207,12 @@ def update(output=OUTPUT,state_path=STATE,fetch=request,now=None,pause=jitter):
                 bundle_grouped([proposed[key] for key in SPECS if key in proposed],actual)
                 result=proposed;dirty=True;ls["pending"]=None
                 report["downloaded"].append(cid)
+                # Extract only after the core full response and revision pass
+                # validation. Optional data must not delay or reject fixtures.
+                try:
+                    details_updates.append(normalize_details(raw,item))
+                except Exception as error:
+                    report.setdefault("details_failed",[]).append((cid,type(error).__name__))
             else:
                 gid=choose_group(old,clock,ls["pollCount"])
                 ls["pollCount"]=(ls["pollCount"]+1)%1_000_000
@@ -256,6 +265,13 @@ def update(output=OUTPUT,state_path=STATE,fetch=request,now=None,pause=jitter):
     # Even failures/backoff/pending markers must persist across scheduled
     # runners, without rewriting the validated fixture file on failure.
     save_state(state_path,state)
+    # The canonical snapshot is already durably written. Failed optional
+    # extraction cannot change it; stale details fail the consumer join.
+    if details_updates:
+        try:
+            report["details"]=update_details(details_path,details_updates,observed())
+        except Exception as error:
+            report.setdefault("details_failed",[]).append(("sidecar",type(error).__name__))
     report["competitions"]=len(result)
     report["fixtures"]=sum(len(c["matches"]) for c in result.values())
     return report

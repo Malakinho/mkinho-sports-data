@@ -14,3 +14,26 @@ Data source: [OpenLigaDB](https://www.openligadb.de/) ([API terms](https://openl
 
 Please use the cached file responsibly with local caching, backoff and low request rates. Do not have individual clients poll OpenLigaDB.
 
+
+### Optional match details (independent sidecar)
+
+`data/match-details-v1.json` is an optional bounded ODbL supplement generated only from **already validated full league responses** on the existing schedule. It does not cause any extra upstream API requests, doesn't change v1/v3 schemas and is not required for normal fixture display. It may be absent until the first ordinary valid full response, and some competitions may lack details until their next legitimate full refresh. Actual optional-field coverage is measured in each ordinary workflow run; the source's schema is not proof of data completeness.
+
+The producer includes only nonempty, plain-text stadium/city information directly reported for a fixture; football half-time results with unique consistent result type 1, and complete football goal sequences that reach the canonical reported score with unambiguous cumulative one-goal increments and scorer names/minutes. Optional invalid/missing fields are omitted independently. No unfinished game receives score-like details. Ice hockey and darts do not inherit football half-time or goal semantics. Names and minutes are reported by the community, not an independently verified real-time result. No participant image URLs, artwork, free-form comments, inferred venues, live status, standings, or extra network queries are included. A separate league table/goalgetters endpoint is not queried by this producer.
+
+**Consumer contract:**
+
+- The root keys are `schema: "mkinho-sports-odbl/match-details-v1"`, `source: "OpenLigaDB"`, `sourceUrl: "https://openligadb.de/"`, `license: "ODbL-1.0"`, `licenseUrl: "https://opendatacommons.org/licenses/odbl/1-0/"` and `competitions`. The latter contains at most eleven entries with exact keys `league`, `season`, `fetchedAtUtc` and `matches`.
+- At most 96 rows per competition, total UTF-8 bytes at most 512 KiB. Rows come from 14 days before through 30 days after the actual full observation; nearer fixtures take priority if the bound is reached. The producer removes very old observations on subsequent updates. Unknown/synthetic examples are never committed as production data.
+- Row identity keys are `id`, `kickoffUtc`, `team1Id`, `team2Id`. Optional keys are `venue` (nonempty object with `stadium` and/or `city`), `reportedFinalScore`, `halfTimeScore`, `goals`. The reported final score exists **only when at least one score detail exists**, to bind those details to the canonical fixture score; it is not an authoritative new score.
+- Goal objects have exactly `goalId`, `minute` (integer 1–160), `scorer`, `scoringTeamId` (team credited by cumulative score), `score` (2 nonnegative integers), `penalty`, `ownGoal`, `overtime` (each boolean or null if not reported). At most 24 goals per row. An incomplete, unsupported or conflicting sequence is omitted in its entirety, not guessed. Own goals are credited to the team whose score increased, not assumed to be the scorer's club.
+- Independently validate the bounded JSON/schema/attribution, then join by exact league/season and canonical full `fetchedAtUtc`, and exact fixture ID, kickoff and ordered team IDs. Score details additionally require canonical `status == "reported_finished"` and exact equality to canonical `finalScore`. For v3 require the matching canonical group to exist, have no `needsRefresh` flag and have a fresh actual `verifiedAtUtc` (e.g. at most 48 h); for v1 apply the normal full snapshot freshness bound. Reject future observation timestamps except the existing ten-minute clock-skew allowance. Do not copy/advance sidecar `fetchedAtUtc` from later group-only checks. A failed sidecar fetch/write, stale or mismatched sidecar, pending group, or absent row never impairs normal fixtures, EPG-only events or playback.
+- Label optional data as reported information with actual observation time, never as a confirmed live result. No score details or sidecar venue can independently establish that an EPG broadcast is live; do not infer playback channels from the sidecar. Prefer loading only when Sports is in use, and never during playback.
+
+Illustrative synthetic row (not an actual fixture or production data):
+
+```json
+{"id":123,"kickoffUtc":"2026-12-24T18:00:00Z","team1Id":1,"team2Id":2,"venue":{"stadium":"Test Ground","city":"Test City"},"reportedFinalScore":[1,0],"halfTimeScore":[1,0],"goals":[{"goalId":456,"minute":42,"scorer":"Test Player","scoringTeamId":1,"score":[1,0],"penalty":false,"ownGoal":false,"overtime":false}]}
+```
+
+Source reference: [OpenLigaDB API schema](https://api.openligadb.de/swagger/v1/swagger.json) and [Samples documentation](https://github.com/OpenLigaDB/OpenLigaDB-Samples). OpenLigaDB's API terms permit sparing central conditional requests; their data license explicitly excludes externally hosted graphics and trademarks. No theme/logo change or extra provider access is needed for these optional factual fields.

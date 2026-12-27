@@ -8,6 +8,8 @@ from pathlib import Path
 import tempfile
 import os
 
+from match_details import FILENAME,normalize_details,update_details
+
 MAX_BYTES = 2 * 1024 * 1024
 EXPECTED = 306
 LEAGUE = "bl1"
@@ -83,26 +85,37 @@ def normalize(raw, season, checked_at):
                 fetchedAtUtc=checked_at,matches=sorted(rows.values(),key=lambda m:(m["kickoffUtc"],m["id"])))
 
 
-def update():
-    now=datetime.now(timezone.utc)
+def update(output=OUTPUT,details_path=None,fetch=None,now=None):
+    now=now or datetime.now(timezone.utc)
+    output=Path(output)
+    details_path=Path(details_path) if details_path is not None else output.parent/FILENAME
     season=now.year if now.month >= 7 else now.year-1
     url=f"https://api.openligadb.de/getmatchdata/{LEAGUE}/{season}"
     request=urllib.request.Request(url,headers={"User-Agent":"MKinho-Sports-Data (https://github.com/Malakinho/mkinho-sports-data)","Accept":"application/json"})
-    with urllib.request.urlopen(request,timeout=30) as reply:
-        if reply.geturl()!=url:
-            raise ValueError("unexpected redirect")
-        raw=reply.read(MAX_BYTES+1)
+    if fetch is None:
+        with urllib.request.urlopen(request,timeout=30) as reply:
+            if reply.geturl()!=url:
+                raise ValueError("unexpected redirect")
+            raw=reply.read(MAX_BYTES+1)
+    else:
+        raw=fetch(LEAGUE,season)
     result=normalize(raw,season,now.strftime("%Y-%m-%dT%H:%M:%SZ"))
-    OUTPUT.parent.mkdir(parents=True,exist_ok=True)
+    output.parent.mkdir(parents=True,exist_ok=True)
     # Only replace after complete validation; failed jobs never erase last good data.
-    fd,tmp=tempfile.mkstemp(dir=OUTPUT.parent,prefix=".snapshot-",suffix=".tmp")
+    fd,tmp=tempfile.mkstemp(dir=output.parent,prefix=".snapshot-",suffix=".tmp")
     try:
         with os.fdopen(fd,"w",encoding="utf-8") as file:
             json.dump(result,file,ensure_ascii=False,separators=(",",":"))
             file.write("\n")
-        os.replace(tmp,OUTPUT)
+        os.replace(tmp,output)
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
+    # Optional detail data is independent from successful fixture publication.
+    try:
+        comp=normalize_details(raw,result)
+        print("details:",update_details(details_path,[comp],now))
+    except Exception as error:
+        print("details_failed:",type(error).__name__)
 
 
 if __name__=="__main__":
