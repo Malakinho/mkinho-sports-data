@@ -1,6 +1,6 @@
 # Data license
 
-The adapted OpenLigaDB database in `data/bundesliga.json` and `data/competitions-v3.json` is made available under the Open Data Commons Open Database License (ODbL) version 1.0.
+The adapted OpenLigaDB database in `data/bundesliga.json`, `data/competitions-v3.json` and optional `data/match-details-v1.json` is made available under the Open Data Commons Open Database License (ODbL) version 1.0.
 
 Source: OpenLigaDB, https://www.openligadb.de/
 Source license: https://openligadb.de/lizenz

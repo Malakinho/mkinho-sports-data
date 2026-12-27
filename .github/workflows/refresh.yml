@@ -24,6 +24,9 @@ jobs:
       - name: Commit only validated public snapshot
         run: |
           git add -- data/bundesliga.json
+          if [ -f data/match-details-v1.json ]; then
+            git add -- data/match-details-v1.json
+          fi
           if git diff --cached --quiet; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -36,6 +39,9 @@ jobs:
           git add -- data/competitions-v3-poll-state.json
           if [ -f data/competitions-v3.json ]; then
             git add -- data/competitions-v3.json
+          fi
+          if [ -f data/match-details-v1.json ]; then
+            git add -- data/match-details-v1.json
           fi
           if git diff --cached --quiet; then exit 0; fi
           git config user.name "github-actions[bot]"
