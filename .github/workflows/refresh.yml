@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 1
+      - name: Record existing runner time budget
+        run: echo "TABLE_JOB_START=$(date -u +%s)" >> "$GITHUB_ENV"
       - run: python3 -m unittest -v
       - run: python3 cache.py
       - name: Commit only validated public snapshot
@@ -49,3 +51,28 @@ jobs:
           git commit -m "Update verified competition groups and polling state"
           git push origin HEAD:main
 
+
+      - name: Optional Bundesliga table preclaim (ordinary schedule only)
+        id: table_claim
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: |
+          python3 standings.py prepare
+          if ! grep -Fxq 'claimed=true' "$GITHUB_OUTPUT"; then exit 0; fi
+          git add -- data/standings-v1-poll-state.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Reserve bounded scheduled Bundesliga table attempt"
+          git push origin HEAD:main
+      - name: Optional bounded Bundesliga table refresh
+        if: github.event_name == 'schedule' && steps.table_claim.outcome == 'success' && steps.table_claim.outputs.claimed == 'true'
+        continue-on-error: true
+        run: |
+          python3 standings.py execute
+          git add -- data/standings-v1-poll-state.json
+          if [ -f data/standings-v1.json ]; then
+            git add -- data/standings-v1.json
+          fi
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Record optional Bundesliga table observation"
+          git push origin HEAD:main
