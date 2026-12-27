@@ -52,27 +52,32 @@ jobs:
           git push origin HEAD:main
 
 
-      - name: Optional Bundesliga table preclaim (ordinary schedule only)
+      - name: Record ordinary source completion
+        run: echo "TABLE_ORDINARY_COMPLETED=$(date -u +%s)" >> "$GITHUB_ENV"
+      - name: Optional shared table preclaim (ordinary schedule only)
         id: table_claim
         if: github.event_name == 'schedule'
         continue-on-error: true
         run: |
-          python3 standings.py prepare
+          python3 standings_multi.py prepare
           if ! grep -Fxq 'claimed=true' "$GITHUB_OUTPUT"; then exit 0; fi
-          git add -- data/standings-v1-poll-state.json
+          git add -- data/standings-v1-poll-state.json data/standings-v2-poll-state.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Reserve bounded scheduled Bundesliga table attempt"
+          git commit -m "Reserve bounded scheduled league table attempt"
           git push origin HEAD:main
-      - name: Optional bounded Bundesliga table refresh
+      - name: Optional bounded league table refresh
         if: github.event_name == 'schedule' && steps.table_claim.outcome == 'success' && steps.table_claim.outputs.claimed == 'true'
         continue-on-error: true
         run: |
-          python3 standings.py execute
-          git add -- data/standings-v1-poll-state.json
+          python3 standings_multi.py execute
+          git add -- data/standings-v1-poll-state.json data/standings-v2-poll-state.json
           if [ -f data/standings-v1.json ]; then
             git add -- data/standings-v1.json
           fi
+          if [ -f data/standings-multi-v1.json ]; then
+            git add -- data/standings-multi-v1.json
+          fi
           if git diff --cached --quiet; then exit 0; fi
-          git commit -m "Record optional Bundesliga table observation"
+          git commit -m "Record optional league table observation"
           git push origin HEAD:main

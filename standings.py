@@ -262,18 +262,7 @@ def execute(directory, clock, start, run, fetch=request, delay=time.sleep):
 
 
 if __name__ == "__main__":
-    if os.environ.get("GITHUB_EVENT_NAME") != "schedule" or os.environ.get("GITHUB_REPOSITORY") != "Malakinho/mkinho-sports-data" or os.environ.get("GITHUB_REF") != "refs/heads/main":
-        print("table_deferred: not ordinary main schedule")
-        sys.exit(0)
-    clock = lambda: datetime.now(timezone.utc)
-    start = datetime.fromtimestamp(int(os.environ["TABLE_JOB_START"]), timezone.utc)
-    run = os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"]
-    if sys.argv[1:] == ["prepare"]:
-        result = prepare(DATA, clock(), start, run)
-        print("table:", result)
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            out.write("claimed=" + ("true" if result == "claimed" else "false") + "\n")
-    elif sys.argv[1:] == ["execute"]:
-        print("table:", execute(DATA, clock, start, run))
-    else:
-        sys.exit("invalid operation")
+    # Retain the BL1 schema/normalization helpers; all runnable scheduling
+    # now passes through the one shared claim, including old script paths.
+    from standings_multi import main
+    main()
