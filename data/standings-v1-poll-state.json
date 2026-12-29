@@ -1,1 +1,1 @@
-{"attemptUtc":"2026-12-28T11:18:52Z","digest":"8b2400a4ff6e42f1d432f32b192581d9bf481020f59083e81f332297d3515896","failures":0,"lastSlot":"2026-12-28-AM","retryNotBeforeUtc":null,"run":"52283831555:1","schema":"mkinho-sports-standings-poll/v1","status":"success"}
+{"attemptUtc":"2026-12-29T21:50:04Z","digest":"43d64dc4d3ea14139492a83bc18e6042e6f6eeb794a1bd62b07ffd7bc559ca00","failures":1,"lastSlot":"2026-12-29-PM","retryNotBeforeUtc":"2026-12-30T09:50:04Z","run":"52621073888:1","schema":"mkinho-sports-standings-poll/v1","status":"claimed"}
