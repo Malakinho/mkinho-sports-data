@@ -1,11 +1,13 @@
 """Proposed optional central v3 producer. One request per league per run:
-initial/changed full refresh OR one cheap group-change poll. No live polling,
+initial/changed full refresh, one bounded scheduled table-basis refresh, OR
+one cheap group-change poll. No live polling,
 new schedule, app integration, public upload, or automatic API retry.
 """
+from collections import Counter
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from email.utils import parsedate_to_datetime
-import copy,json,random,re,time
+import copy,json,os,random,re,time
 import urllib.error,urllib.request
 
 from normalize_multi import SPECS,MAX_BUNDLE,MAX_RAW,utc,strict_json,num
@@ -23,6 +25,9 @@ STATE_SCHEMA="mkinho-sports-poll-state/v1"
 STATE_LIMIT=32*1024
 POLL_LIMIT=512
 STATE_FIELDS={"schema","lastSlot","lastRunUtc","blockedUntilUtc","failures","leagues"}
+TABLE_REFRESH_FIELD="tableRefreshNext"
+TABLE_LEAGUES=("bl3","bl2")
+TABLE_REFRESH_AGE=timedelta(hours=36)
 LEAGUE_STATE={"season","pollCount","pending"}
 PENDING_FIELDS={"groupId","sourceChangeStamp"}
 
@@ -63,8 +68,10 @@ def request(cid,season,group=None):
 def state_initial():return dict(schema=STATE_SCHEMA,lastSlot=None,lastRunUtc=None,blockedUntilUtc=None,failures=0,leagues={})
 def slot(now):return now.strftime("%Y-%m-%d")+("-AM" if now.hour<12 else "-PM")
 def validate_state(state):
-    if not isinstance(state,dict) or set(state)!=STATE_FIELDS or state["schema"]!=STATE_SCHEMA:
+    if not isinstance(state,dict) or set(state) not in (STATE_FIELDS,STATE_FIELDS|{TABLE_REFRESH_FIELD}) or state["schema"]!=STATE_SCHEMA:
         raise ValueError("invalid poll state")
+    if TABLE_REFRESH_FIELD in state and state[TABLE_REFRESH_FIELD] not in TABLE_LEAGUES:
+        raise ValueError("invalid table refresh rotation")
     last=state["lastSlot"]
     if last is not None:
         if not isinstance(last,str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}-(AM|PM)",last):
@@ -138,12 +145,54 @@ def choose_group(comp,now,poll_count):
                 groups[gid]["verifiedAtUtc"] if near else "",distance,gid)
     return min(groups,key=rank)
 
+def choose_table_refresh(previous,state,now):
+    """One *replacement* for a normal group poll, only for the two table leagues.
+    No extra request; rotate even when an actual selected attempt fails. Avoid
+    bypassing a known pending revision or the ordinary season/import path.
+    """
+    next_league=state.get(TABLE_REFRESH_FIELD,TABLE_LEAGUES[0])
+    for cid in (next_league,*(x for x in TABLE_LEAGUES if x!=next_league)):
+        old=previous.get(cid)
+        season=select_season(cid,now)
+        ls=state["leagues"].get(cid)
+        if (old is not None and ls is not None and old["season"]==season==ls["season"]
+                and ls["pending"] is None and not any(g["needsRefresh"] for g in old["groupVerification"])
+                and now-utc(old["fetchedAtUtc"])>=TABLE_REFRESH_AGE):
+            return cid
+    return None
+
+
+def validate_table_refresh(old,item,spec):
+    """Reject partial/rolled-back full responses before refreshing observations.
+    Ordinary normalizer validates exact teams, round robin and result coverage;
+    additionally require the complete expected matchday shape and no rollback
+    against any prior observed group revision.
+    """
+    expected_groups=set(range(1,2*(spec.teams-1)+1))
+    groups={g["groupId"]:g for g in item["groupVerification"]}
+    if set(groups)!=expected_groups:
+        raise ValueError("incomplete scheduled table refresh groups")
+    if Counter(m["groupId"] for m in item["matches"])!=Counter({g:spec.teams//2 for g in expected_groups}):
+        raise ValueError("incomplete scheduled table refresh fixtures")
+    for g in old["groupVerification"]:
+        current=groups.get(g["groupId"])
+        if current is None or compare_change(current["sourceChangeStamp"],g["sourceChangeStamp"]) not in (0,1):
+            raise ValueError("scheduled table refresh rolled back observed revision")
+    prior={(m["team1Id"],m["team2Id"]):m for m in old["matches"]}
+    for row in item["matches"]:
+        before=prior.get((row["team1Id"],row["team2Id"]))
+        if before is not None and before["finalScore"] is not None and row["finalScore"] is None:
+            raise ValueError("scheduled table refresh lost a known final score")
+
+
 def jitter():time.sleep(random.SystemRandom().uniform(1.1,2.9))
 
-def update(output=OUTPUT,state_path=STATE,fetch=request,now=None,pause=jitter,details_path=None):
+def update(output=OUTPUT,state_path=STATE,fetch=request,now=None,pause=jitter,details_path=None,scheduled=False):
     """Inject fetch/time/pause for deterministic offline tests. A marker
     change schedules a full fetch at the NEXT normal invocation; no pair
-    of requests to the same league in a single run, even on failure."""
+    of requests to the same league in a single run, even on failure.
+    On an ordinary schedule only, one due table-basis retrieval may replace
+    a marker poll; all original transport, backoff and revision guards apply."""
     testing=now is not None
     clock=now or datetime.now(timezone.utc)
     if clock.tzinfo is None:raise ValueError("UTC clock required")
@@ -170,6 +219,7 @@ def update(output=OUTPUT,state_path=STATE,fetch=request,now=None,pause=jitter,de
     state["lastSlot"]=current_slot
     state["lastRunUtc"]=observation(clock)
     dirty=False
+    table_refresh=choose_table_refresh(previous,state,clock) if scheduled else None
     def observed():
         return clock if testing else datetime.now(timezone.utc).replace(microsecond=0)
     for cid,spec in SPECS.items():
@@ -195,10 +245,18 @@ def update(output=OUTPUT,state_path=STATE,fetch=request,now=None,pause=jitter,de
                 ls["pending"]=None;pending=None
         pause()  # jitter all requests, max one per league in this slot
         try:
-            if new or pending is not None:
+            periodic_table=(cid==table_refresh and not new and pending is None)
+            if new or pending is not None or periodic_table:
+                if periodic_table:
+                    # Consume the single selected rotation attempt even if its
+                    # response fails. Only one request to this league per slot.
+                    state[TABLE_REFRESH_FIELD]=next(x for x in TABLE_LEAGUES if x!=cid)
+                    report["table_basis_attempt"]=cid
                 raw=fetch(cid,season,None)
                 actual=observed();checked=observation(actual)
                 item=normalize_grouped(raw,spec,season,checked)
+                if periodic_table:
+                    validate_table_refresh(old,item,spec)
                 if pending is not None and not new:
                     g=next((x for x in item["groupVerification"] if x["groupId"]==pending["groupId"]),None)
                     if g is None or compare_change(g["sourceChangeStamp"],pending["sourceChangeStamp"]) not in (0,1):
@@ -277,7 +335,10 @@ def update(output=OUTPUT,state_path=STATE,fetch=request,now=None,pause=jitter,de
     return report
 
 if __name__=="__main__":
-    report=update()
+    ordinary=(os.environ.get("GITHUB_EVENT_NAME")=="schedule"
+              and os.environ.get("GITHUB_REPOSITORY")=="Malakinho/mkinho-sports-data"
+              and os.environ.get("GITHUB_REF")=="refs/heads/main")
+    report=update(scheduled=ordinary)
     for key,value in report.items():print(f"{key}: {value}")
     # State must be committed even on a failed first fetch so backoff and
     # run-slot protection survive. The job should separately report absence

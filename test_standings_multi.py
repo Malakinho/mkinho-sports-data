@@ -8,7 +8,7 @@ from pathlib import Path
 
 import standings as old
 import standings_multi as multi
-from cache_conditional import state_initial as group_initial, save_state as save_group, slot
+from cache_conditional import state_initial as group_initial, save_state as save_group, slot, update as refresh_groups, load_existing
 from normalize_multi import SPECS
 from normalize_v3 import normalize_grouped,bundle_grouped
 from test_conditional import raw_fixture
@@ -215,6 +215,66 @@ class TestSharedStandings(unittest.TestCase):
         self.assertEqual(self.execute("3:1"),"failed")
         self.assertEqual((self.d/multi.MULTI_FILE).read_bytes(),before)
         self.assertEqual(self.calls,["bl1","bl2"])
+
+    def test_scheduled_stale_basis_correction_reaches_real_table_entrypoint(self):
+        """Use the same producer and claim/execute flow as the scheduled workflow;
+        injected sources only, including 34/38 groups and real score arithmetic.
+        """
+        # Seed the already-verified BL1 table so normal fair selection moves on.
+        old.write(self.d/"standings-v1.json",old.normalize(old.encode(bl1_source(self.base,self.now)),self.base,self.now),old.MAX_OUTPUT)
+        t=self.now-timedelta(hours=60)
+        stale={league:group_fixture(league,t) for league in multi.SPECS}
+        grouped_path=self.d/"competitions-v3.json"
+        state_path=self.d/"competitions-v3-poll-state.json"
+        grouped_path.write_bytes(bundle_grouped(list(stale.values()),self.now))
+        g=group_initial()
+        g.update(lastSlot=slot(t),lastRunUtc=old.stamp(t),
+                 leagues={league:dict(season=2026,pollCount=4,pending=None) for league in multi.SPECS})
+        save_group(state_path,g)
+        r=self.now-timedelta(seconds=25)
+        calls=[]
+        def fixture_source(cid,season,group=None):
+            calls.append((cid,group))
+            comp=stale.get(cid)
+            if comp is None:raise ValueError("unapproved synthetic fixture")
+            marks={x["groupId"]:x["sourceChangeStamp"] for x in comp["groupVerification"]}
+            if group is not None:return marks[group]
+            return old.encode([dict(matchID=m["id"],leagueShortcut=cid,leagueSeason=season,
+                matchDateTimeUTC=m["kickoffUtc"],group=dict(groupOrderID=m["groupId"]),
+                matchIsFinished=m["status"]=="reported_finished",lastUpdateDateTime=marks[m["groupId"]],
+                matchResults=[dict(resultTypeID=2,pointsTeam1=m["finalScore"][0],pointsTeam2=m["finalScore"][1])] if m["finalScore"] is not None else [],
+                team1=dict(teamId=m["team1Id"],teamName=m["team1"]),team2=dict(teamId=m["team2Id"],teamName=m["team2"])) for m in comp["matches"]])
+        report=refresh_groups(grouped_path,state_path,fixture_source,r,pause=lambda:None,scheduled=True)
+        self.assertEqual(report["table_basis_attempt"],"bl3")
+        self.assertEqual(report["downloaded"],["bl3"])
+        self.assertEqual(len(calls),len({cid for cid,_ in calls}))
+        self.grouped=load_existing(grouped_path,self.now)
+        self.assertEqual(len(self.grouped["bl3"]["groupVerification"]),38)
+        self.assertEqual(self.claim("99:1"),"claimed")
+        self.assertEqual(self.execute("99:1"),"success")
+        self.assertEqual(self.calls,["bl3"])
+        entries=multi.read_multi(self.d/multi.MULTI_FILE,self.now)
+        self.assertEqual(len(entries["bl3"]["rows"]),20)
+        self.assertTrue(multi.compatible(entries["bl3"],self.grouped["bl3"],self.now))
+        self.assertNotIn("bl2",entries)
+        # Next ordinary slot can refresh BL2 rather than repeatedly fetching BL3.
+        self.now+=timedelta(hours=12)
+        self.start=self.now-timedelta(seconds=45)
+        self.completed=self.now-timedelta(seconds=15)
+        self.base=bl1_fixture(self.now)
+        old.write(self.d/"bundesliga.json",self.base,MAX_CANONICAL)
+        report=refresh_groups(grouped_path,state_path,fixture_source,self.now-timedelta(seconds=25),pause=lambda:None,scheduled=True)
+        self.assertEqual(report["table_basis_attempt"],"bl2")
+        self.grouped=load_existing(grouped_path,self.now)
+        self.assertEqual(len(self.grouped["bl2"]["groupVerification"]),34)
+        self.assertEqual(self.claim("100:1"),"claimed")
+        self.assertEqual(self.execute("100:1"),"success")
+        self.assertEqual(self.calls,["bl3","bl2"])
+        entries2=multi.read_multi(self.d/multi.MULTI_FILE,self.now)
+        self.assertEqual(entries2["bl3"],entries["bl3"])
+        self.assertEqual(len(entries2["bl2"]["rows"]),18)
+        self.assertTrue(multi.compatible(entries2["bl2"],self.grouped["bl2"],self.now))
+
 
 MAX_CANONICAL=128*1024
 if __name__=="__main__":unittest.main()

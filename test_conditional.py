@@ -35,7 +35,7 @@ class Conditional(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
         self.output=self.root/"data.json";self.state=self.root/"state.json"
     def tearDown(self):self.temp.cleanup()
-    def run_update(self,when,answers):
+    def run_update(self,when,answers,scheduled=False):
         calls=[]
         def fetch(cid,season,group=None):
             calls.append((cid,season,group))
@@ -43,7 +43,7 @@ class Conditional(unittest.TestCase):
             if isinstance(answer,Exception):raise answer
             if callable(answer):return answer(cid,season,group)
             return answer
-        result=update(self.output,self.state,fetch,when,pause=lambda:None)
+        result=update(self.output,self.state,fetch,when,pause=lambda:None,scheduled=scheduled)
         self.assertEqual(len(calls),len({x[0] for x in calls}))
         return result,calls
     def initial(self):
@@ -191,5 +191,86 @@ class Conditional(unittest.TestCase):
         self.assertEqual(current["matches"],initial["matches"])
         self.assertTrue(any(g["verifiedAtUtc"]==initial["fetchedAtUtc"] for g in current["groupVerification"]))
         self.assertTrue(any(g["verifiedAtUtc"]==observation(later) for g in current["groupVerification"]))
+
+    def test_scheduled_table_basis_rotates_and_replaces_markers(self):
+        """Reproduce the two stale full bases seen in the real scheduled run."""
+        self.run_update(NOW,{"bl2":raw_fixture("bl2"),"bl3":raw_fixture("bl3")})
+        old=load_existing(self.output,NOW)
+        t=NOW+timedelta(hours=60)
+        r,calls=self.run_update(t,{"bl2":MARKER,"bl3":raw_fixture("bl3")},scheduled=True)
+        self.assertEqual(r["table_basis_attempt"],"bl3")
+        self.assertEqual(r["downloaded"],["bl3"])
+        self.assertEqual(len([c for c in calls if c[0] in ("bl2","bl3")]),2)
+        self.assertIn(("bl3",2026,None),calls)
+        self.assertTrue(any(cid=="bl2" and gid is not None for cid,_,gid in calls))
+        first=load_existing(self.output,t)
+        self.assertEqual(first["bl2"]["fetchedAtUtc"],old["bl2"]["fetchedAtUtc"])
+        self.assertEqual(first["bl3"]["fetchedAtUtc"],observation(t))
+        self.assertEqual(len(first["bl3"]["groupVerification"]),38)
+        self.assertTrue(all(g["verifiedAtUtc"]==observation(t) for g in first["bl3"]["groupVerification"]))
+        self.assertEqual(load_state(self.state)["tableRefreshNext"],"bl2")
+        t+=timedelta(hours=12)
+        r,calls=self.run_update(t,{"bl2":raw_fixture(),"bl3":MARKER},scheduled=True)
+        self.assertEqual(r["table_basis_attempt"],"bl2")
+        self.assertEqual(r["downloaded"],["bl2"])
+        self.assertEqual(load_state(self.state)["tableRefreshNext"],"bl3")
+        second=load_existing(self.output,t)
+        self.assertEqual(len(second["bl2"]["groupVerification"]),34)
+        self.assertEqual(second["bl3"]["fetchedAtUtc"],first["bl3"]["fetchedAtUtc"])
+        r,calls=self.run_update(t+timedelta(hours=12),{"bl2":MARKER,"bl3":MARKER},scheduled=True)
+        self.assertNotIn("table_basis_attempt",r)
+        self.assertTrue(all(gid is not None for cid,_,gid in calls if cid in ("bl2","bl3")))
+
+    def test_manual_dispatch_never_uses_periodic_full_fetch(self):
+        self.initial()
+        r,calls=self.run_update(NOW+timedelta(hours=60),{"bl2":MARKER},scheduled=False)
+        self.assertNotIn("table_basis_attempt",r)
+        self.assertTrue(any(cid=="bl2" and gid is not None for cid,_,gid in calls))
+        self.assertEqual(load_existing(self.output,NOW+timedelta(hours=60))["bl2"]["fetchedAtUtc"],observation(NOW))
+
+    def test_failed_table_basis_preserves_last_good_and_rotates(self):
+        self.run_update(NOW,{"bl2":raw_fixture(),"bl3":raw_fixture("bl3")})
+        t=NOW+timedelta(hours=60)
+        before=load_existing(self.output,NOW)["bl3"]
+        # Same valid round-robin but deliberately older source revisions.
+        rolled=raw_fixture("bl3").replace(MARKER.encode(),b"2026-12-19T12:23:45.123")
+        r,calls=self.run_update(t,{"bl2":MARKER,"bl3":rolled},scheduled=True)
+        self.assertEqual(r["table_basis_attempt"],"bl3")
+        self.assertIn(("bl3","ValueError"),r["failed"])
+        self.assertEqual(load_existing(self.output,t)["bl3"],before)
+        self.assertEqual(load_state(self.state)["tableRefreshNext"],"bl2")
+        r,_=self.run_update(t+timedelta(hours=12),{"bl2":raw_fixture(),"bl3":MARKER},scheduled=True)
+        self.assertEqual(r["table_basis_attempt"],"bl2")
+        self.assertEqual(r["downloaded"],["bl2"])
+
+    def test_table_basis_rejects_bad_group_shape_and_keeps_old_data(self):
+        self.initial();t=NOW+timedelta(hours=60)
+        rows=json.loads(raw_fixture())
+        rows[0]["group"]["groupOrderID"]=2
+        old=self.output.read_bytes()
+        r,_=self.run_update(t,{"bl2":json.dumps(rows).encode()},scheduled=True)
+        self.assertIn(("bl2","ValueError"),r["failed"])
+        self.assertEqual(self.output.read_bytes(),old)
+
+    def test_table_basis_overload_does_not_retry_or_bypass_backoff(self):
+        self.run_update(NOW,{"bl2":raw_fixture(),"bl3":raw_fixture("bl3")})
+        t=NOW+timedelta(hours=60)
+        r,calls=self.run_update(t,{"bl2":MARKER,"bl3":UpstreamBackoff(429,"86400")},scheduled=True)
+        self.assertEqual(r["table_basis_attempt"],"bl3")
+        self.assertEqual(calls[-1],("bl3",2026,None))
+        self.assertEqual(r["backoff"],observation(t+timedelta(days=1)))
+        r,calls=self.run_update(t+timedelta(hours=12),{},scheduled=True)
+        self.assertEqual(calls,[])
+        self.assertEqual(r["backoff"],observation(t+timedelta(days=1)))
+
+    def test_known_pending_group_uses_existing_revision_path(self):
+        self.initial();t=NOW+timedelta(hours=60)
+        r,_=self.run_update(t,{"bl2":NEW_MARKER},scheduled=False)
+        gid=r["pending"][0][1]
+        r,calls=self.run_update(t+timedelta(hours=12),{"bl2":raw_fixture(change=gid)},scheduled=True)
+        self.assertNotIn("table_basis_attempt",r)
+        self.assertEqual(r["downloaded"],["bl2"])
+        self.assertIn(("bl2",2026,None),calls)
+
 
 if __name__=="__main__":unittest.main()
